@@ -1,9 +1,12 @@
 package dev.rdh.argentum.impl.render.entity;
 
 import dev.rdh.argentum.impl.Argentum;
+import dev.rdh.argentum.impl.render.gui.font.FontSet;
 import dev.rdh.argentum.impl.render.terrain.ArgentumWorldRenderer;
 import dev.rdh.argentum.mixin.features.model.BufferBuilderAccessor;
+import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.render.TextRenderer;
 import net.minecraft.client.render.platform.GLX;
 import net.minecraft.client.render.platform.GlStateManager;
 import net.minecraft.client.render.texture.Texture;
@@ -19,6 +22,7 @@ import org.joml.Matrix4f;
 import org.joml.Matrix4fStack;
 import org.joml.Matrix4fc;
 import org.joml.Vector3f;
+import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.GL11;
 
 import java.nio.ByteOrder;
@@ -49,6 +53,10 @@ public final class NameTagBatch {
     private final List<Pass> passes = new ArrayList<>();
     private final BufferUploader uploader = new BufferUploader();
     private final NameTagInstancing instancing = new NameTagInstancing();
+    private static final int BACKGROUNDS = 512;
+    private final Object2ObjectOpenHashMap<BackgroundKey, CachedQuads> backgrounds = new Object2ObjectOpenHashMap<>();
+    private final BackgroundKey backgroundKey = new BackgroundKey();
+    private int[] backgroundText = new int[16 * TEXT_STRIDE];
     private Matrix4fc camera;
     private boolean active;
     private int depth;
@@ -58,6 +66,25 @@ public final class NameTagBatch {
     private int passCount;
     private float lightU = 240.0F;
     private float lightV = 240.0F;
+
+    // while a tag is captured, its gl state and matrix calls will only reach glsm's cache and the mirrored stack
+    // this only flushes and texture unit changes load them into gl, so a mod drawing raw gl inside a tag will break
+    private boolean deferring;
+    private boolean loaded;
+    private boolean underflowed;
+    private int[] deferredCaps = new int[8];
+    private boolean[] capsBefore = new boolean[8];
+    private boolean[] capsAfter = new boolean[8];
+    private int deferredCapCount;
+    private boolean maskDeferred;
+    private boolean maskBefore;
+    private boolean maskAfter;
+    private final float[] colorBefore = new float[4];
+    private boolean normalDeferred;
+    private float normalX;
+    private float normalY;
+    private float normalZ;
+    private final FloatBuffer matrixBuffer = BufferUtils.createFloatBuffer(16);
 
     public static NameTagBatch active() {
         ArgentumWorldRenderer renderer = ArgentumWorldRenderer.instanceNullable();
@@ -94,6 +121,8 @@ public final class NameTagBatch {
         this.passCount = 0;
         this.depth = 0;
         this.active = false;
+        this.deferring = false;
+        this.loaded = false;
     }
 
     public void enter() {
@@ -102,11 +131,109 @@ public final class NameTagBatch {
             this.pushes = 0;
             this.matrixMode = GL11.GL_MODELVIEW;
             this.lost = false;
+            this.deferring = true;
+            this.loaded = false;
+            this.underflowed = false;
+            this.deferredCapCount = 0;
+            this.maskDeferred = false;
+            this.normalDeferred = false;
+            GlStateManager.Color color = GlStateManager.COLOR;
+            this.colorBefore[0] = color.r;
+            this.colorBefore[1] = color.g;
+            this.colorBefore[2] = color.b;
+            this.colorBefore[3] = color.a;
         }
     }
 
     public void exit() {
-        this.depth--;
+        if (--this.depth > 0) return;
+        if (this.deferring) this.applyDeferred();
+        this.deferring = false;
+        if (this.loaded && !this.underflowed) this.inModelView(GL11::glPopMatrix);
+        this.loaded = false;
+    }
+
+    public boolean defers() {
+        return this.depth > 0 && this.deferring;
+    }
+
+    public void deferCap(int cap, boolean enabled) {
+        for (int i = 0; i < this.deferredCapCount; i++) {
+            if (this.deferredCaps[i] == cap) {
+                this.capsAfter[i] = enabled;
+                return;
+            }
+        }
+        if (this.deferredCapCount == this.deferredCaps.length) {
+            this.deferredCaps = Arrays.copyOf(this.deferredCaps, this.deferredCapCount * 2);
+            this.capsBefore = Arrays.copyOf(this.capsBefore, this.deferredCapCount * 2);
+            this.capsAfter = Arrays.copyOf(this.capsAfter, this.deferredCapCount * 2);
+        }
+        this.deferredCaps[this.deferredCapCount] = cap;
+        this.capsBefore[this.deferredCapCount] = !enabled;
+        this.capsAfter[this.deferredCapCount++] = enabled;
+    }
+
+    public void deferDepthMask(boolean mask) {
+        if (!this.maskDeferred) this.maskBefore = !mask;
+        this.maskDeferred = true;
+        this.maskAfter = mask;
+    }
+
+    public void deferNormal(float x, float y, float z) {
+        this.normalDeferred = true;
+        this.normalX = x;
+        this.normalY = y;
+        this.normalZ = z;
+    }
+
+    // GL takes the tag's state and matrix, for a draw the batch can't capture
+    public void load() {
+        if (this.depth == 0) return;
+        if (this.deferring) {
+            this.applyDeferred();
+            this.deferring = false;
+        }
+        if (!this.loaded) {
+            this.inModelView(() -> {
+                GL11.glPushMatrix();
+                this.loadMatrix();
+            });
+            this.loaded = true;
+        }
+    }
+
+    private void applyDeferred() {
+        for (int i = 0; i < this.deferredCapCount; i++) {
+            if (this.capsBefore[i] == this.capsAfter[i]) continue;
+            if (this.capsAfter[i]) GL11.glEnable(this.deferredCaps[i]);
+            else GL11.glDisable(this.deferredCaps[i]);
+        }
+        this.deferredCapCount = 0;
+        if (this.maskDeferred && this.maskBefore != this.maskAfter) GL11.glDepthMask(this.maskAfter);
+        this.maskDeferred = false;
+        GlStateManager.Color color = GlStateManager.COLOR;
+        if (color.r != this.colorBefore[0] || color.g != this.colorBefore[1] || color.b != this.colorBefore[2] || color.a != this.colorBefore[3]) {
+            GL11.glColor4f(color.r, color.g, color.b, color.a);
+        }
+        if (this.normalDeferred) GL11.glNormal3f(this.normalX, this.normalY, this.normalZ);
+        this.normalDeferred = false;
+    }
+
+    private void inModelView(Runnable action) {
+        if (this.matrixMode != GL11.GL_MODELVIEW) GL11.glMatrixMode(GL11.GL_MODELVIEW);
+        action.run();
+        if (this.matrixMode != GL11.GL_MODELVIEW) GL11.glMatrixMode(this.matrixMode);
+    }
+
+    private void loadMatrix() {
+        GL11.glLoadMatrix(this.matrices.get(this.matrixBuffer));
+    }
+
+    // after a mirrored change: whether GL's own call can be skipped
+    private boolean mirrored() {
+        if (this.loaded) this.loadMatrix();
+        return true;
     }
 
     public void setLight(float u, float v) {
@@ -118,47 +245,61 @@ public final class NameTagBatch {
         this.matrixMode = mode;
     }
 
-    public void pushMatrix() {
-        if (!this.tracks()) return;
+    // these return whether GL's own call can be skipped: the mirrored stack holds the tag's matrix
+    public boolean pushMatrix() {
+        if (!this.tracks()) return false;
         if (this.pushes == STACK_SIZE - 1) {
+            this.load();
             this.lost = true;
-            return;
+            return false;
         }
         this.matrices.pushMatrix();
         this.pushes++;
+        return true;
     }
 
-    public void popMatrix() {
-        if (!this.tracks()) return;
+    public boolean popMatrix() {
+        if (!this.tracks()) return false;
         if (this.pushes == 0) {
+            this.load();
             this.lost = true;
-            return;
+            this.underflowed = true;
+            return false;
         }
         this.matrices.popMatrix();
         this.pushes--;
+        return this.mirrored();
     }
 
-    public void loadIdentity() {
-        if (this.tracks()) this.matrices.identity();
+    public boolean loadIdentity() {
+        if (!this.tracks()) return false;
+        this.matrices.identity();
+        return this.mirrored();
     }
 
-    public void translate(float x, float y, float z) {
-        if (this.tracks()) this.matrices.translate(x, y, z);
+    public boolean translate(float x, float y, float z) {
+        if (!this.tracks()) return false;
+        this.matrices.translate(x, y, z);
+        return this.mirrored();
     }
 
-    public void rotate(float angle, float x, float y, float z) {
+    public boolean rotate(float angle, float x, float y, float z) {
+        if (!this.tracks()) return false;
         float length = (float)Math.sqrt(x * x + y * y + z * z);
-        if (this.tracks() && length != 0.0F) {
-            this.matrices.rotate((float)Math.toRadians(angle), x / length, y / length, z / length);
-        }
+        if (length != 0.0F) this.matrices.rotate((float)Math.toRadians(angle), x / length, y / length, z / length);
+        return this.mirrored();
     }
 
-    public void scale(float x, float y, float z) {
-        if (this.tracks()) this.matrices.scale(x, y, z);
+    public boolean scale(float x, float y, float z) {
+        if (!this.tracks()) return false;
+        this.matrices.scale(x, y, z);
+        return this.mirrored();
     }
 
-    public void multiply(FloatBuffer matrix) {
-        if (this.tracks()) this.matrices.mul(this.multiplied.set(matrix));
+    public boolean multiply(FloatBuffer matrix) {
+        if (!this.tracks()) return false;
+        this.matrices.mul(this.multiplied.set(matrix));
+        return this.mirrored();
     }
 
     public boolean canCaptureText() {
@@ -198,13 +339,13 @@ public final class NameTagBatch {
     }
 
     public void text(Identifier location, int[] vertices, int length, float x, float y, int alpha, CachedQuads cached) {
-        if (location != null && this.instancing.available()) {
+        if (location != null && this.canInstance()) {
             Pass pass = this.pass(this.texture(location));
             if (pass.instanceable()) {
                 int base = this.instancing.quads(cached, vertices, length);
-                int tag = base < 0 ? -1 : this.instancing.tag(this.matrices, x, y, (int)this.lightU & 0xFFFF, (int)this.lightV & 0xFFFF, alpha);
+                int tag = base < 0 ? -1 : this.instancing.tag(this.matrices, x, y, (int)this.lightU & 0xFFFF, (int)this.lightV & 0xFFFF);
                 if (tag >= 0) {
-                    pass.refs(base, length / TEXT_STRIDE / 4, tag);
+                    pass.refs(base, length / TEXT_STRIDE / 4, tag, alpha);
                     return;
                 }
             }
@@ -229,14 +370,85 @@ public final class NameTagBatch {
         }
 
         buffer.end();
-        if (buffer.getVertexCount() >= 4) {
+        if (buffer.getVertexCount() >= 4 && (textured || !this.background(buffer))) {
             this.quads(this.pass(textured ? GlStateManager.TEXTURES[0].texture : 0), buffer, textured);
         }
         buffer.clear();
         return true;
     }
 
+    private boolean canInstance() {
+        return this.instancing.available();
+    }
+
+    private boolean background(BufferBuilder buffer) {
+        if (!this.canInstance()) return false;
+        int count = buffer.getVertexCount();
+        if (count % 4 != 0) return false;
+        int length = count * DECORATION_STRIDE;
+        if (this.source.length < length) this.source = new int[length];
+        ((BufferBuilderAccessor) buffer).argentum$getIntBuffer().get(0, this.source, 0, length);
+        int alpha = -1;
+        for (int vertex = 0; vertex < count; vertex++) {
+            int from = vertex * DECORATION_STRIDE;
+            int vertexAlpha = this.source[from + 3] >>> ALPHA_SHIFT & 0xFF;
+            if (Float.intBitsToFloat(this.source[from + 2]) != 0.0F || alpha != -1 && vertexAlpha != alpha) return false;
+            alpha = vertexAlpha;
+        }
+
+        CachedQuads cached = this.backgrounds.get(this.backgroundKey.set(this.source, length));
+        if (cached == null) {
+            if (this.backgrounds.size() == BACKGROUNDS) this.backgrounds.clear();
+            cached = new CachedQuads();
+            this.backgrounds.put(new BackgroundKey().set(Arrays.copyOf(this.source, length), length), cached);
+        }
+
+        TextRenderer textRenderer = Minecraft.getInstance().textRenderer;
+        Identifier white = textRenderer.argentum$getBatcher().fonts().whitePage(null, textRenderer.getUnicode());
+        int uv = Float.floatToRawIntBits(FontSet.whiteUv());
+        int[] text = this.backgroundText.length < count * TEXT_STRIDE ? this.backgroundText = new int[count * TEXT_STRIDE] : this.backgroundText;
+        for (int vertex = 0; vertex < count; vertex++) {
+            int from = vertex * DECORATION_STRIDE;
+            int to = vertex * TEXT_STRIDE;
+            text[to] = this.source[from];
+            text[to + 1] = this.source[from + 1];
+            text[to + 2] = this.source[from + 2];
+            text[to + 3] = uv;
+            text[to + 4] = uv;
+            text[to + 5] = this.source[from + 3];
+        }
+        this.text(white, text, count * TEXT_STRIDE, 0.0F, 0.0F, alpha, cached);
+        return true;
+    }
+
+    private static final class BackgroundKey {
+        private int[] vertices;
+        private int length;
+        private int hash;
+
+        private BackgroundKey set(int[] vertices, int length) {
+            this.vertices = vertices;
+            this.length = length;
+            int hash = length;
+            for (int i = 0; i < length; i++) hash = 31 * hash + vertices[i];
+            this.hash = hash;
+            return this;
+        }
+
+        @Override
+        public boolean equals(Object object) {
+            return object instanceof BackgroundKey key && key.length == this.length
+                    && Arrays.equals(key.vertices, 0, key.length, this.vertices, 0, this.length);
+        }
+
+        @Override
+        public int hashCode() {
+            return this.hash;
+        }
+    }
+
     public void flush() {
+        this.load();
         if (this.passCount == 0) return;
 
         GlStateManager.Depth depth = GlStateManager.DEPTH;
@@ -454,11 +666,11 @@ public final class NameTagBatch {
             return !this.alphaTest || this.alphaFunc == GL11.GL_GREATER;
         }
 
-        private void refs(int base, int quads, int tag) {
+        private void refs(int base, int quads, int tag, int alpha) {
             if (this.refs.length < (this.refCount + quads) * 2) {
                 this.refs = Arrays.copyOf(this.refs, Math.max(this.refs.length * 2, (this.refCount + quads) * 2));
             }
-            int tagBits = Float.floatToRawIntBits(tag);
+            int tagBits = Float.floatToRawIntBits(tag + alpha / 256.0F);
             for (int quad = 0; quad < quads; quad++) {
                 int offset = (this.refCount + quad) * 2;
                 this.refs[offset] = Float.floatToRawIntBits(base + quad);

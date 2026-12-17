@@ -67,6 +67,11 @@ final class InstanceBatcher {
         return this.models.computeIfAbsent(model, ignored -> new ModelGeometry());
     }
 
+    void forget(InstanceGeometry geometry) {
+        this.textures.values().forEach(map -> map.values().forEach(batch -> batch.parts.remove(geometry)));
+        this.arrayTextures.values().forEach(map -> map.values().forEach(batch -> batch.parts.remove(geometry)));
+    }
+
     void delete(CommandList commandList) {
         if (this.white != null) {
             this.white.clearGlId();
@@ -169,17 +174,20 @@ final class InstanceBatcher {
         if (hasTranslucent) {
             GlStateManager.disableBlend();
             program.getInterface().setAlphaPass(InstanceShader.ALPHA_OPAQUE);
-            Stats opaque = this.renderPass(commandList, program, InstanceRenderPass.TRANSLUCENT);
+            Stats opaque = this.renderPass(commandList, program, InstanceRenderPass.TRANSLUCENT, false);
             draws += opaque.draws;
             textureCount += opaque.textures;
 
             GlStateManager.enableBlend();
             GlStateManager.blendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
             program.getInterface().setAlphaPass(InstanceShader.ALPHA_TRANSLUCENT);
-            Stats translucent = this.renderPass(commandList, program, InstanceRenderPass.TRANSLUCENT);
-            draws += translucent.draws;
-            textureCount += translucent.textures;
             GlStateManager.enableCull();
+            GlStateManager.cullFace(GL11.GL_FRONT);
+            Stats back = this.renderPass(commandList, program, InstanceRenderPass.TRANSLUCENT);
+            GlStateManager.cullFace(GL11.GL_BACK);
+            Stats front = this.renderPass(commandList, program, InstanceRenderPass.TRANSLUCENT, false);
+            draws += back.draws + front.draws;
+            textureCount += back.textures + front.textures;
             items = this.renderItems(commandList, program, InstanceRenderPass.ITEM);
             draws += items.draws;
             textureCount += items.textures;
@@ -380,6 +388,10 @@ final class InstanceBatcher {
     }
 
     private Stats renderPass(CommandList commandList, GlProgram<InstanceShader> program, InstanceRenderPass pass) {
+        return this.renderPass(commandList, program, pass, pass == InstanceRenderPass.TRANSLUCENT);
+    }
+
+    private Stats renderPass(CommandList commandList, GlProgram<InstanceShader> program, InstanceRenderPass pass, boolean sort) {
         if (!this.has(pass)) return Stats.EMPTY;
 
         int draws = 0;
@@ -393,11 +405,11 @@ final class InstanceBatcher {
             if (batch.pool == null) {
                 textureManager.bind(batch.texture);
                 program.getInterface().setTextureArray(false);
-                draws += batch.render(commandList, program, pass == InstanceRenderPass.TRANSLUCENT);
+                draws += batch.render(commandList, program, sort);
             } else {
                 int previous = batch.pool.bind();
                 program.getInterface().setTextureArray(true);
-                draws += batch.render(commandList, program, pass == InstanceRenderPass.TRANSLUCENT);
+                draws += batch.render(commandList, program, sort);
                 batch.pool.restore(previous);
             }
             textureCount++;

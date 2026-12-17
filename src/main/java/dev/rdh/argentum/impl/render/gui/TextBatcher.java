@@ -10,6 +10,7 @@ import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Object2ObjectLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.render.platform.GlStateManager;
 import net.minecraft.client.render.texture.TextureManager;
@@ -30,6 +31,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.IntBuffer;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -63,8 +65,20 @@ public final class TextBatcher {
 
     private final Object2IntOpenHashMap<String> widthCache = new Object2IntOpenHashMap<>(256);
     { this.widthCache.defaultReturnValue(-1); }
-    private final Object2ObjectLinkedOpenHashMap<GeometryKey, Geometry> geometryCache = new Object2ObjectLinkedOpenHashMap<>(256);
+    private final Object2ObjectOpenHashMap<GeometryKey, Geometry> geometryCache = new Object2ObjectOpenHashMap<>(256);
+    private long lookups;
+    private static final int KEPT_BATCHES = 4;
+    private static final int KEPT_BATCH_VERTICES = 64;
+    private final Map<Identifier, KeptBatch[]> keptBatches = new Object2ObjectOpenHashMap<>(4);
     private final GeometryKey lookupKey = new GeometryKey();
+    private final Object2IntOpenHashMap<GeometryKey> shades = new Object2IntOpenHashMap<>(256);
+    { this.shades.defaultReturnValue(-1); }
+    private int shade;
+    private String scannedText;
+    private boolean scannedCacheable;
+    private final Thread owner = Thread.currentThread();
+    private String lastWidthText;
+    private int lastWidth;
 
     private Identifier texture;
     private boolean drawing;
@@ -165,6 +179,8 @@ public final class TextBatcher {
     public void clearCaches() {
         this.generation++;
         this.widthCache.clear();
+        this.lastWidthText = null;
+        this.shades.clear();
         this.asciiObfuscation = null;
         this.unicodeObfuscation = null;
         this.fonts.reset();
@@ -183,9 +199,14 @@ public final class TextBatcher {
     public int stringWidth(String text, boolean unicode) {
         if (text == null) return 0;
 
-        boolean cache = Minecraft.getInstance().isOnSameThread();
+        boolean cache = Thread.currentThread() == this.owner;
+        if (cache && text == this.lastWidthText) return this.lastWidth;
         int cached = cache ? this.widthCache.getInt(text) : -1;
-        if (cached != -1) return cached;
+        if (cached != -1) {
+            this.lastWidthText = text;
+            this.lastWidth = cached;
+            return cached;
+        }
 
         float total = 0.0F;
         boolean bold = false;
@@ -205,6 +226,8 @@ public final class TextBatcher {
         if (cache) {
             this.widthCache.put(text, rounded);
             if (this.widthCache.size() > WIDTH_CACHE_SIZE) this.widthCache.clear();
+            this.lastWidthText = text;
+            this.lastWidth = rounded;
         }
         return rounded;
     }
@@ -219,11 +242,83 @@ public final class TextBatcher {
     public boolean shouldFlushBeforeImmediate(String text) {
         return this.elementBatchDepth > 0 && this.beforeImmediateText != null
                 && text != null && !text.isEmpty()
-                && (!Argentum.CONFIG.fontBatching || !cacheable(text));
+                && (!Argentum.CONFIG.fontBatching || !this.cacheable(text));
     }
 
     public void runBeforeImmediateText() {
         this.beforeImmediateText.run();
+    }
+
+    // the gray a shadowed string's glyphs can carry their shadow at, or 0 when it must be drawn as two layers
+    public int shadowShade(String text, int color, int[] colors, boolean unicode) {
+        if (this.vanilla || unicode || !Argentum.CONFIG.fontBatching || color >>> 24 != 0xFF || text.isEmpty()) return 0;
+
+        GeometryKey key = this.lookupKey.set(text, true, -1, color, 0, 0, 0);
+        int cached = this.shades.getInt(key);
+        if (cached != -1) return cached;
+
+        int shade = this.findShade(text, color, colors);
+        this.shades.put(new GeometryKey(key), shade);
+        if (this.shades.size() > WIDTH_CACHE_SIZE) this.shades.clear();
+        return shade;
+    }
+
+    private int findShade(String text, int color, int[] colors) {
+        IntArrayList pairs = new IntArrayList(4);
+        pairs.add(color & 0xFFFFFF);
+        pairs.add((color & 0xFCFCFC) >> 2);
+        List<Glyph> glyphs = new ObjectArrayList<>(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            char character = text.charAt(i);
+            if (character == SECTION && i + 1 < text.length()) {
+                int code = FORMATTING.indexOf(Character.toLowerCase(text.charAt(++i)));
+                if (code >= 16 && code < 21) return 0;
+                if (code < 16) {
+                    int index = code < 0 ? 15 : code;
+                    pairs.add(colors[index] & 0xFFFFFF);
+                    pairs.add(colors[index + 16] & 0xFFFFFF);
+                }
+                continue;
+            }
+            int codepoint = text.codePointAt(i);
+            i += Character.charCount(codepoint) - 1;
+            Glyph glyph = this.fonts.glyph(codepoint, false);
+            if (!glyph.visible()) continue;
+            if (glyph.unicodePage) return 0;
+            glyphs.add(glyph);
+        }
+
+        shades:
+        for (int shade = Glyph.Shadowed.FIRST_SHADE; shade < Glyph.Shadowed.FIRST_SHADE + 4; shade++) {
+            for (int i = 0; i < pairs.size(); i += 2) {
+                if (!tints(shade, pairs.getInt(i), pairs.getInt(i + 1))) continue shades;
+            }
+            for (Glyph glyph : glyphs) {
+                if (this.fonts.bakeShadowed(glyph, shade) == null) return 0;
+            }
+            return shade;
+        }
+        return 0;
+    }
+
+    // whether a texel of gray `shade` tinted by `main` comes out as `shadow` in every channel
+    private static boolean tints(int shade, int main, int shadow) {
+        for (int shift = 0; shift < 24; shift += 8) {
+            double tinted = shade * (main >> shift & 0xFF) / 255.0;
+            long rounded = Math.round(tinted);
+            if (rounded != (shadow >> shift & 0xFF) || Math.abs(tinted - rounded) > 0.45) return false;
+        }
+        return true;
+    }
+
+    public float beginShadowed(String text, int shade, float x, float y, TextureManager textureManager,
+            int[] colors, boolean unicode) {
+        this.shade = shade;
+        try {
+            return this.begin(text, false, 0, x, y, textureManager, colors, unicode);
+        } finally {
+            this.shade = 0;
+        }
     }
 
     public float begin(String text, boolean shadow, int style, float x, float y, TextureManager textureManager,
@@ -241,19 +336,24 @@ public final class TextBatcher {
             this.nameTags = null;
         }
 
-        if (!batching || !cacheable(text) || (style & OBFUSCATED) != 0) {
+        if (!batching || (style & OBFUSCATED) != 0) {
+            this.flushElementBatch(textureManager);
+            return this.draw(text, shadow, style, x, y, textureManager, colors, unicode);
+        }
+
+        GeometryKey key = this.lookupKey.set(text, shadow, style,
+                Float.floatToIntBits(this.red), Float.floatToIntBits(this.green), Float.floatToIntBits(this.blue), this.shade
+        );
+        Geometry geometry = this.geometryCache.get(key);
+        if (geometry == null && !this.cacheable(text)) {
             this.flushElementBatch(textureManager);
             return this.draw(text, shadow, style, x, y, textureManager, colors, unicode);
         }
         this.appendable = this.elementBatchDepth > 0 || this.nameTags != null;
-
-        GeometryKey key = this.lookupKey.set(text, shadow, style,
-                Float.floatToIntBits(this.red), Float.floatToIntBits(this.green), Float.floatToIntBits(this.blue)
-        );
-        Geometry geometry = this.geometryCache.getAndMoveToLast(key);
         if (geometry != null) {
+            geometry.used = ++this.lookups;
             int alpha = this.alphaByte();
-            for (Segment segment : geometry.segments()) {
+            for (Segment segment : geometry.segments) {
                 if (this.appendable) {
                     if (this.nameTags == null) segment.setAlpha(alpha);
                     this.append(segment, x, y);
@@ -262,11 +362,11 @@ public final class TextBatcher {
                     this.drawCached(segment, alpha, x, y);
                 }
             }
-            GlStateManager.color4f(geometry.red(), geometry.green(), geometry.blue(), this.alpha);
-            this.setColor(geometry.red(), geometry.green(), geometry.blue(), this.alpha);
-            this.endStyle = geometry.style();
-            this.endColor = geometry.color();
-            return geometry.advance();
+            GlStateManager.color4f(geometry.red, geometry.green, geometry.blue, this.alpha);
+            this.setColor(geometry.red, geometry.green, geometry.blue, this.alpha);
+            this.endStyle = geometry.style;
+            this.endColor = geometry.color;
+            return geometry.advance;
         }
 
         this.pendingKey = new GeometryKey(key);
@@ -363,6 +463,18 @@ public final class TextBatcher {
     }
 
     private void glyph(Glyph glyph, float x, float y, boolean italic, TextureManager textureManager) {
+        if (this.shade != 0) {
+            Glyph.Shadowed shadowed = this.fonts.bakeShadowed(glyph, this.shade);
+            this.useTexture(textureManager, shadowed.page());
+            float top = y + glyph.top;
+            this.quad(
+                    x, top, shadowed.u0(), shadowed.v0(),
+                    x, top + glyph.height + 1.0F - 0.01F, shadowed.u0(), shadowed.v1(),
+                    x + glyph.width + 1.0F - 0.01F, top, shadowed.u1(), shadowed.v0(),
+                    x + glyph.width + 1.0F - 0.01F, top + glyph.height + 1.0F - 0.01F, shadowed.u1(), shadowed.v1()
+            );
+            return;
+        }
         Identifier page = this.fonts.bake(glyph);
         if (page == null) return;
 
@@ -400,12 +512,12 @@ public final class TextBatcher {
     public void end(float x, int style, int color) {
         this.flush();
         if (!this.pendingSegments.isEmpty()) {
-            this.geometryCache.put(this.pendingKey, new Geometry(this.pendingSegments.toArray(new Segment[0]),
+            Geometry geometry = new Geometry(this.pendingSegments.toArray(new Segment[0]),
                     x - this.originX, style, this.red, this.green, this.blue,
-                    hasColorCode(this.pendingKey.text) ? color : -1));
-            if (this.geometryCache.size() > GEOMETRY_CACHE_SIZE) {
-                delete(this.geometryCache.removeFirst());
-            }
+                    hasColorCode(this.pendingKey.text) ? color : -1);
+            geometry.used = ++this.lookups;
+            this.geometryCache.put(this.pendingKey, geometry);
+            if (this.geometryCache.size() > GEOMETRY_CACHE_SIZE) this.evictOlderHalf();
         }
         this.pendingKey = null;
         this.pendingSegments.clear();
@@ -425,6 +537,22 @@ public final class TextBatcher {
         }
     }
 
+    private void evictOlderHalf() {
+        long[] used = new long[this.geometryCache.size()];
+        int i = 0;
+        for (Geometry geometry : this.geometryCache.values()) used[i++] = geometry.used;
+        Arrays.sort(used);
+        long cutoff = used[used.length / 2];
+        var entries = this.geometryCache.values().iterator();
+        while (entries.hasNext()) {
+            Geometry geometry = entries.next();
+            if (geometry.used < cutoff) {
+                delete(geometry);
+                entries.remove();
+            }
+        }
+    }
+
     public void invalidateGeometry() {
         for (Geometry geometry : this.geometryCache.values()) {
             delete(geometry);
@@ -433,7 +561,7 @@ public final class TextBatcher {
     }
 
     private static void delete(Geometry geometry) {
-        for (Segment segment : geometry.segments()) {
+        for (Segment segment : geometry.segments) {
             if (segment.buffer != null) segment.buffer.delete();
         }
     }
@@ -530,7 +658,15 @@ public final class TextBatcher {
         return false;
     }
 
-    private static boolean cacheable(String text) {
+    private boolean cacheable(String text) {
+        if (text != this.scannedText) {
+            this.scannedText = text;
+            this.scannedCacheable = scanCacheable(text);
+        }
+        return this.scannedCacheable;
+    }
+
+    private static boolean scanCacheable(String text) {
         if (text.isEmpty()) return false;
 
         for (int i = 0; i < text.length(); i++) {
@@ -627,8 +763,46 @@ public final class TextBatcher {
 
             buffer.end();
             textureManager.bind(entry.getKey());
-            this.upload(buffer);
+            if (buffer.getVertexCount() < KEPT_BATCH_VERTICES) {
+                this.upload(buffer);
+                continue;
+            }
+            this.draw(this.keptBatch(entry.getKey(), buffer), FORMAT, 0.0F, 0.0F);
+            buffer.clear();
         }
+    }
+
+    private VertexBuffer keptBatch(Identifier texture, BufferBuilder buffer) {
+        IntBuffer vertices = buffer.getBuffer().asIntBuffer();
+        vertices.limit(buffer.getVertexCount() * FORMAT.getIntSize());
+        KeptBatch[] kept = this.keptBatches.computeIfAbsent(texture, _ -> new KeptBatch[KEPT_BATCHES]);
+        int oldest = 0;
+        for (int i = 0; i < kept.length; i++) {
+            KeptBatch batch = kept[i];
+            if (batch == null) {
+                oldest = i;
+                break;
+            }
+            if (batch.vertices.length == vertices.remaining() && IntBuffer.wrap(batch.vertices).equals(vertices)) {
+                batch.used = ++this.lookups;
+                return batch.buffer;
+            }
+            if (batch.used < kept[oldest].used) oldest = i;
+        }
+
+        KeptBatch batch = kept[oldest];
+        if (batch == null) batch = kept[oldest] = new KeptBatch();
+        batch.vertices = new int[vertices.remaining()];
+        vertices.get(batch.vertices);
+        batch.used = ++this.lookups;
+        batch.buffer.upload(this.uploadBuffer(batch.vertices));
+        return batch.buffer;
+    }
+
+    private static final class KeptBatch {
+        private final VertexBuffer buffer = new VertexBuffer(FORMAT);
+        private int[] vertices;
+        private long used;
     }
 
     private static final class GeometryKey {
@@ -638,21 +812,23 @@ public final class TextBatcher {
         private int red;
         private int green;
         private int blue;
+        private int shade;
 
         private GeometryKey() {
         }
 
         private GeometryKey(GeometryKey key) {
-            this.set(key.text, key.shadow, key.style, key.red, key.green, key.blue);
+            this.set(key.text, key.shadow, key.style, key.red, key.green, key.blue, key.shade);
         }
 
-        private GeometryKey set(String text, boolean shadow, int style, int red, int green, int blue) {
+        private GeometryKey set(String text, boolean shadow, int style, int red, int green, int blue, int shade) {
             this.text = text;
             this.shadow = shadow;
             this.style = style;
             this.red = red;
             this.green = green;
             this.blue = blue;
+            this.shade = shade;
             return this;
         }
 
@@ -665,6 +841,7 @@ public final class TextBatcher {
                     && this.red == key.red
                     && this.green == key.green
                     && this.blue == key.blue
+                    && this.shade == key.shade
                     && this.text.equals(key.text);
         }
 
@@ -675,7 +852,8 @@ public final class TextBatcher {
             hash = 31 * hash + this.style;
             hash = 31 * hash + this.red;
             hash = 31 * hash + this.green;
-            return 31 * hash + this.blue;
+            hash = 31 * hash + this.blue;
+            return 31 * hash + this.shade;
         }
     }
 
@@ -707,5 +885,24 @@ public final class TextBatcher {
         }
     }
 
-    private record Geometry(Segment[] segments, float advance, int style, float red, float green, float blue, int color) {}
+    private static final class Geometry {
+        private final Segment[] segments;
+        private final float advance;
+        private final int style;
+        private final float red;
+        private final float green;
+        private final float blue;
+        private final int color;
+        private long used;
+
+        private Geometry(Segment[] segments, float advance, int style, float red, float green, float blue, int color) {
+            this.segments = segments;
+            this.advance = advance;
+            this.style = style;
+            this.red = red;
+            this.green = green;
+            this.blue = blue;
+            this.color = color;
+        }
+    }
 }
